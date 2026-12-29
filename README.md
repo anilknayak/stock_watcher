@@ -43,8 +43,8 @@ write**), which stays in your browser. You can also use Actions → **Refresh da
 
 ## Deploy a version
 
-Publish a GitHub release with a tag such as `v1.0.0`. The workflow tests and deploys it, and
-the header shows `v1.0.0`. The app is at https://stock-watcher-5f27c.web.app.
+Publish a GitHub release with a tag such as `v1.0.0`. The workflow deploys it, and the header
+shows `v1.0.0`. Tests run earlier, on each pull request into `main`. The app is at https://stock-watcher-5f27c.web.app.
 Then click **⟳ Refresh data** once.
 
 To roll back, run **Deploy on release** from the Actions tab and choose an older tag.

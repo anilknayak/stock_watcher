@@ -1,6 +1,6 @@
 name: Deploy on release
 
-# Publishing a GitHub release deploys it; the release tag is the version shown in the UI.
+# Tests run on pull requests (test.yml). Publishing a GitHub release deploys it; the release tag is the version shown in the UI.
 on:
   release:
     types: [published]
@@ -11,16 +11,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - run: docker compose run --rm --build test
-
   deploy:
-    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
