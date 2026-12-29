@@ -1,20 +1,19 @@
-"""Storage in Firestore, plus an in-memory cache for downloaded prices and news.
+"""Firestore access for the refresh job, plus an in-memory cache for downloads.
 
-Locally the Firestore emulator is used (FIRESTORE_EMULATOR_HOST), so development never
-touches the deployed data.
+The browser reads and writes Firestore itself (see firestore.rules). The job reads your list
+and saves what it computed. Big results are stored as one JSON string, which keeps them
+readable in a single request and clear of Firestore's per-document index limits.
 """
 import hashlib
+import json
 import os
 import time
 from functools import lru_cache
 
-from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore
-from google.cloud.firestore_v1.base_query import FieldFilter
 
 from .seeds import SEED_DEPENDENCIES
 
-CACHE_LIMIT = 600
 _cache: dict[str, tuple[float, object]] = {}
 
 
@@ -28,12 +27,6 @@ def doc_id(*parts: str) -> str:
     return hashlib.sha1("|".join(parts).encode()).hexdigest()[:20]
 
 
-def _link(parent: str, symbol: str, name: str, category: str, relationship: str,
-          origin: str) -> dict:
-    return {"parent_key": parent, "symbol": symbol, "name": name, "category": category,
-            "relationship": relationship, "origin": origin}
-
-
 def init() -> None:
     """Load the starter links once, so links you delete stay deleted."""
     marker = client().collection("meta").document("seeded")
@@ -41,70 +34,48 @@ def init() -> None:
         return
     batch = client().batch()
     for parent, links in SEED_DEPENDENCIES.items():
-        for link in links:
-            ref = client().collection("dependencies").document(doc_id(parent, link[0]))
-            batch.set(ref, _link(parent, *link, origin="starter"))
+        for symbol, name, category, relationship in links:
+            ref = client().collection("dependencies").document(doc_id(parent, symbol))
+            batch.set(ref, {"parent_key": parent, "symbol": symbol, "name": name,
+                            "category": category, "relationship": relationship,
+                            "origin": "starter"})
     batch.set(marker, {"at": firestore.SERVER_TIMESTAMP})
     batch.commit()
 
 
-def _with_id(snapshot) -> dict:
-    return {"id": snapshot.id, **snapshot.to_dict()}
+def read_all(collection: str) -> list[dict]:
+    return [{**s.to_dict(), "id": s.id} for s in client().collection(collection).stream()]
 
 
-def list_companies() -> list[dict]:
-    rows = [_with_id(s) for s in client().collection("companies").stream()]
-    return sorted(rows, key=lambda r: r["name"].lower())
+def read(collection: str, document: str) -> dict | None:
+    snapshot = client().collection(collection).document(document).get()
+    return snapshot.to_dict() if snapshot.exists else None
 
 
-def get_company(company_id: str) -> dict | None:
-    snapshot = client().collection("companies").document(company_id).get()
-    return _with_id(snapshot) if snapshot.exists else None
+def update(collection: str, document: str, values: dict) -> None:
+    client().collection(collection).document(document).update(values)
 
 
-def add_company(record: dict) -> dict | None:
-    """Returns None if the company is already in the list."""
-    ref = client().collection("companies").document(doc_id(record["key"]))
-    try:
-        ref.create(record)
-    except AlreadyExists:
-        return None
-    return {"id": ref.id, **record}
+def publish(collection: str, document: str, payload) -> None:
+    client().collection(collection).document(document).set({
+        "json": json.dumps(payload, separators=(",", ":"), allow_nan=False),
+        "updated": firestore.SERVER_TIMESTAMP,
+    })
 
 
-def remove_company(company_id: str) -> None:
-    client().collection("companies").document(company_id).delete()
-
-
-def list_links(parent_key: str) -> list[dict]:
-    query = client().collection("dependencies").where(
-        filter=FieldFilter("parent_key", "==", parent_key))
-    return sorted((_with_id(s) for s in query.stream()),
-                  key=lambda r: (r["category"], r["name"]))
-
-
-def save_link(parent: str, symbol: str, name: str, category: str, relationship: str) -> None:
-    ref = client().collection("dependencies").document(doc_id(parent, symbol))
-    ref.set(_link(parent, symbol, name, category, relationship, origin="user"))
-
-
-def remove_link(link_id: str) -> None:
-    client().collection("dependencies").document(link_id).delete()
+def prune(collection: str, keep: set[str]) -> None:
+    """Delete results belonging to companies no longer in the list."""
+    for ref in client().collection(collection).list_documents():
+        if ref.id not in keep:
+            ref.delete()
 
 
 def cached(key: str, ttl: float, loader):
-    """Return a cached value, or load it. Falls back to stale data if the load fails."""
+    """Return a cached value, or load it, so one run never downloads the same thing twice."""
     entry = _cache.get(key)
     if entry and time.time() - entry[0] < ttl:
         return entry[1]
-    try:
-        value = loader()
-    except Exception:
-        if entry:
-            return entry[1]
-        raise
+    value = loader()
     if value:  # do not cache empty results from a flaky source
-        if len(_cache) >= CACHE_LIMIT:
-            _cache.pop(next(iter(_cache)), None)
         _cache[key] = (time.time(), value)
     return value

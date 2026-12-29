@@ -4,8 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Stock Watcher</title>
-  <link rel="stylesheet" href="/static/styles.css">
-  <script src="/static/vendor/lightweight-charts.js"></script>
+  <link rel="stylesheet" href="styles.css">
+  <script src="https://unpkg.com/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"
+    integrity="sha384-stKllnUqA9AD0gsKCuUtf5XlqAW7PwIgDagoNsTWkjkBmJ/GZ/uHTgEBxdLV2VSK" crossorigin="anonymous"></script>
 </head>
 <body>
   <header>
@@ -15,6 +16,8 @@
       <a href="#sectors" data-view="sectors">Sectors</a>
       <a href="#analyse" data-view="analyse">Analyse</a>
     </nav>
+    <span id="updated" class="muted small"></span>
+    <button id="refresh">⟳ Refresh data</button>
     <button id="signout" class="ghost" hidden>Sign out</button>
   </header>
 
@@ -76,6 +79,7 @@
       <div class="card">
         <h2>News sentiment</h2>
         <div id="news-counts" class="row wrap"></div>
+        <input id="news-search" type="search" placeholder="Search stored headlines, e.g. earnings or 2026-11" hidden>
         <div id="news-list"></div>
       </div>
 
@@ -98,6 +102,21 @@
     </section>
   </main>
 
+  <dialog id="token-dialog">
+    <form method="dialog" id="token-form">
+      <h2>Connect the Refresh button</h2>
+      <p class="small">The button starts a GitHub Actions run, so it needs a token from your GitHub account.
+        <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">Create a fine-grained token</a>
+        with access to only the <strong>stock_watcher</strong> repository and the permission <strong>Actions: Read and write</strong>.
+        It is saved in this browser only.</p>
+      <div class="row">
+        <input id="token-input" type="password" class="grow" placeholder="Paste the token" autocomplete="off" required>
+        <button value="save">Save and refresh</button>
+        <button value="cancel" class="ghost" formnovalidate>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="sector-dialog">
     <div class="row between">
       <h2 id="dialog-title"></h2>
@@ -112,6 +131,6 @@
   </dialog>
 
   <div id="toast" role="status"></div>
-  <script src="/static/app.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>

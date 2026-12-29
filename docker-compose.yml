@@ -1,34 +1,45 @@
-# Local development only. Data lives in a throwaway Firestore emulator.
+# Local development only. Nothing here touches the deployed data.
 services:
-  firestore:
-    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
-    command: gcloud emulators firestore start --host-port=0.0.0.0:8080
-    healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:8080"]
-      interval: 3s
-      retries: 40
-
   web:
     build:
       context: .
-      target: app
-    environment:
-      FIRESTORE_EMULATOR_HOST: firestore:8080
-      GOOGLE_CLOUD_PROJECT: demo-stock-watcher
+      target: emulators
+    volumes:
+      - ./firebase.json:/srv/firebase.json:ro
+      - ./firestore.rules:/srv/firestore.rules:ro
+      - ./web:/srv/web:ro
+      - ./.emulator-data:/data  # your local list survives restarts
     ports:
-      # Only reachable from this computer. There is no sign-in locally.
-      - "127.0.0.1:${PORT:-8050}:8000"
+      - "127.0.0.1:${PORT:-8050}:5000"
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:9099:9099"
+    stop_signal: SIGINT  # the emulators save your list on Ctrl-C style shutdown
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080"]
+      interval: 3s
+      retries: 60
+
+  # Fetches prices and news for the local list: docker compose run --rm job
+  job:
+    profiles: [tools]
+    build:
+      context: .
+      target: job
+    environment:
+      FIRESTORE_EMULATOR_HOST: web:8080
+      GOOGLE_CLOUD_PROJECT: demo-stock-watcher
     depends_on:
-      firestore:
+      web:
         condition: service_healthy
 
   test:
-    profiles: [test]
+    profiles: [tools]
     build:
       context: .
       target: test
     environment:
-      FIRESTORE_EMULATOR_HOST: firestore:8080
+      FIRESTORE_EMULATOR_HOST: web:8080
     depends_on:
-      firestore:
+      web:
         condition: service_healthy

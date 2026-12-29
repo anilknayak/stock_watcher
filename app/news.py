@@ -8,8 +8,6 @@ from xml.etree import ElementTree
 import requests
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
-from . import db
-
 # Weights are on VADER's -4..4 scale.
 FINANCE_LEXICON = {
     "beat": 2.0, "beats": 2.0, "miss": -2.0, "misses": -2.0, "surge": 2.5, "surges": 2.5,
@@ -89,41 +87,37 @@ def _fetch(query: str) -> list[dict]:
     return parse_feed(response.content)
 
 
-def month_windows(today: date, months: int = 12) -> list[tuple[date, date]]:
+def windows(today: date, since: date | None = None) -> list[tuple[date, date]]:
+    """Month-sized search windows back to `since`, or for a whole year."""
     end = today + timedelta(days=1)
-    windows = []
-    for _ in range(months):
-        start = end - timedelta(days=31)
-        windows.append((start, end))
+    oldest = max(since, today - timedelta(days=372)) if since else today - timedelta(days=371)
+    result = []
+    while end > oldest:
+        start = max(end - timedelta(days=31), oldest)
+        result.append((start, end))
         end = start
-    return windows
+    return result
 
 
-def company_news(name: str, symbol: str | None) -> list[dict]:
-    """Up to a year of relevant, scored headlines, newest first."""
+def company_news(name: str, symbol: str | None, since: date | None = None) -> list[dict]:
+    """Relevant, scored headlines published since a date (default: the past year)."""
+    term = f'"{core_name(name)}"' + (" stock" if symbol else "")
 
-    def load():
-        term = f'"{core_name(name)}"' + (" stock" if symbol else "")
+    def fetch_window(window):
+        start, end = window
+        try:
+            return _fetch(f"{term} after:{start} before:{end}")
+        except (requests.RequestException, ElementTree.ParseError):
+            return None
 
-        def fetch_window(window):
-            start, end = window
-            try:
-                return _fetch(f"{term} after:{start} before:{end}")
-            except (requests.RequestException, ElementTree.ParseError):
-                return None
-
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            batches = list(pool.map(fetch_window, month_windows(datetime.now(timezone.utc).date())))
-        if all(b is None for b in batches):
-            raise RuntimeError("News source is unreachable")
-        seen, items = set(), []
-        for item in (i for batch in batches if batch for i in batch):
-            fingerprint = re.sub(r"\W+", "", item["title"].lower())
-            if fingerprint in seen or not is_relevant(item["title"], name, symbol):
-                continue
-            seen.add(fingerprint)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        batches = list(pool.map(fetch_window, windows(datetime.now(timezone.utc).date(), since)))
+    if any(b is None for b in batches):
+        # A gap would never be fetched again, so fail and retry the whole range next run.
+        raise RuntimeError("News source is unreachable")
+    items = []
+    for item in (i for batch in batches for i in batch):
+        if is_relevant(item["title"], name, symbol):
             value = score(item["title"])
             items.append({**item, "score": value, "label": label(value)})
-        return sorted(items, key=lambda i: i["published"], reverse=True)
-
-    return db.cached(f"news:{symbol or name.upper()}", 6 * 3600, load)
+    return items

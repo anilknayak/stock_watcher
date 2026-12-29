@@ -10,12 +10,6 @@ concurrency:
   group: deploy
   cancel-in-progress: false
 
-env:
-  PROJECT: stock-watcher-5f27c
-  PROJECT_NUMBER: "655339038595"
-  REGION: us-central1
-  SERVICE: stock-watcher
-
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -23,57 +17,22 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - run: docker compose --profile test run --rm --build test
+      - run: docker compose run --rm --build test
 
   deploy:
     needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write # keyless sign-in to Google Cloud
     steps:
       - uses: actions/checkout@v4
-
-      - name: Check the allowed users are configured
-        env:
-          ALLOWED_EMAILS: ${{ secrets.ALLOWED_EMAILS }}
-        run: |
-          if [ -z "$ALLOWED_EMAILS" ]; then
-            echo "::error::Add the repository secret ALLOWED_EMAILS, or nobody can sign in."
-            exit 1
-          fi
-
-      - name: Sign in to Google Cloud
-        uses: google-github-actions/auth@v2
-        with:
-          workload_identity_provider: projects/${{ env.PROJECT_NUMBER }}/locations/global/workloadIdentityPools/github/providers/stock-watcher
-          service_account: github-deployer@${{ env.PROJECT }}.iam.gserviceaccount.com
-
-      - uses: google-github-actions/setup-gcloud@v2
-
-      - name: Build and push the image
+      - name: Stamp the version
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          IMAGE="$REGION-docker.pkg.dev/$PROJECT/app/$SERVICE:${GITHUB_SHA}"
-          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
-          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
-          # The UI adds its own "v", so drop one from the tag.
-          docker build --build-arg APP_VERSION="${TAG#v}" -t "$IMAGE" .
-          docker push "$IMAGE"
-
-      - name: Deploy the app to Cloud Run
-        env:
-          ALLOWED_EMAILS: ${{ secrets.ALLOWED_EMAILS }}
-        run: |
-          # "Unauthenticated" lets Firebase Hosting reach the service; the app checks
-          # the Google sign-in itself. ^;^ lets the email list contain commas.
-          gcloud run deploy "$SERVICE" \
-            --project "$PROJECT" --region "$REGION" --image "$IMAGE" \
-            --service-account "stock-watcher-run@$PROJECT.iam.gserviceaccount.com" \
-            --allow-unauthenticated \
-            --memory 1Gi --cpu 1 --min-instances 0 --max-instances 1 --timeout 60 \
-            --set-env-vars "^;^GOOGLE_CLOUD_PROJECT=$PROJECT;ALLOWED_EMAILS=$ALLOWED_EMAILS"
-
-      - name: Deploy the site and database rules to Firebase
-        run: npx --yes firebase-tools@14 deploy --project "$PROJECT" --only hosting,firestore:rules --non-interactive
+          # The page adds its own "v", so drop one from the tag.
+          jq -n --arg version "${TAG#v}" '{version: $version}' > web/version.json
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+      - run: npx --yes firebase-tools@14 deploy --project stock-watcher-5f27c --only hosting,firestore:rules --non-interactive
