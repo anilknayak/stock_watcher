@@ -14,24 +14,6 @@ SECTORS = [
 PERIODS = {"1m": 21, "3m": 63, "6m": 126, "1y": 252}
 
 
-def search(query: str) -> list[dict]:
-    def load():
-        quotes = yf.Search(query, max_results=10, news_count=0).quotes
-        return [
-            {
-                "symbol": q["symbol"],
-                "name": q.get("longname") or q.get("shortname") or q["symbol"],
-                "exchange": q.get("exchDisp") or q.get("exchange", ""),
-                "sector": q.get("sectorDisp") or q.get("sector") or "",
-                "type": q.get("quoteType", ""),
-            }
-            for q in quotes
-            if q.get("symbol") and q.get("quoteType") in ("EQUITY", "ETF")
-        ]
-
-    return db.cached(f"search:{query.lower()}", 86400, load)
-
-
 def profile(symbol: str) -> dict | None:
     def load():
         info = yf.Ticker(symbol).info
@@ -69,15 +51,7 @@ def _rows(frame) -> list[dict]:
     return rows
 
 
-def history(symbol: str) -> list[dict]:
-    """Daily candles for the last year, adjusted for splits and dividends."""
-    return db.cached(
-        f"history:{symbol}", 900,
-        lambda: _rows(yf.Ticker(symbol).history(period="1y", interval="1d", auto_adjust=True)),
-    )
-
-
-def histories(symbols: list[str]) -> dict[str, list[dict]]:
+def histories(symbols: list[str], period: str = "1y") -> dict[str, list[dict]]:
     """One batched download for many symbols."""
     symbols = sorted(set(symbols))
     if not symbols:
@@ -85,7 +59,7 @@ def histories(symbols: list[str]) -> dict[str, list[dict]]:
 
     def load():
         frame = yf.download(
-            symbols, period="1y", interval="1d", auto_adjust=True,
+            symbols, period=period, interval="1d", auto_adjust=True,
             group_by="ticker", progress=False, threads=True,
         )
         if frame.empty:
@@ -94,7 +68,7 @@ def histories(symbols: list[str]) -> dict[str, list[dict]]:
         result = {s: _rows(frame[s]) for s in symbols if s in available}
         return {s: rows for s, rows in result.items() if rows}
 
-    return db.cached("batch:" + ",".join(symbols), 900, load)
+    return db.cached(f"batch:{period}:" + ",".join(symbols), 900, load)
 
 
 def change(rows: list[dict], days: int) -> float | None:
@@ -105,8 +79,8 @@ def change(rows: list[dict], days: int) -> float | None:
     return round((rows[-1]["close"] / start - 1) * 100, 2) if start else None
 
 
-def sector_leaders(sector: str, period: str, limit: int = 25) -> list[dict]:
-    """Best performers among the 150 largest US-listed companies of a sector."""
+def sector_universe(sector: str) -> list[dict]:
+    """The 150 largest NYSE and Nasdaq companies of a sector."""
 
     def load_universe():
         query = yf.EquityQuery("and", [
@@ -124,7 +98,12 @@ def sector_leaders(sector: str, period: str, limit: int = 25) -> list[dict]:
             for q in result.get("quotes", [])
         ]
 
-    universe = db.cached(f"universe:{sector}", 86400, load_universe)
+    return db.cached(f"universe:{sector}", 86400, load_universe)
+
+
+def sector_leaders(sector: str, period: str, limit: int = 25) -> list[dict]:
+    """Best performers in a sector over the period."""
+    universe = sector_universe(sector)
     prices = histories([c["symbol"] for c in universe])
     ranked = []
     for company in universe:

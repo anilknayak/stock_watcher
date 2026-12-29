@@ -1,13 +1,14 @@
-"""Market data and news are faked. Storage runs against the Firestore emulator."""
+"""Market data and news are faked. Storage and rules run against the Firebase emulators."""
+import json
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 import requests
-from fastapi.testclient import TestClient
 
-from app import analysis, auth, db, market, news
-from app.main import app
+from app import analysis, archive, db, job, market, news
+
+PROJECT = "demo-stock-watcher"  # the project whose rules the emulator loaded
 
 
 def candles(closes, start=date(2026, 1, 5)):
@@ -22,59 +23,108 @@ def candles(closes, start=date(2026, 1, 5)):
     return rows
 
 
-@pytest.fixture
-def client(monkeypatch):
-    emulator = os.environ.get("FIRESTORE_EMULATOR_HOST")
-    assert emulator, "Run the tests against the Firestore emulator, never real data"
-    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "demo-tests")
-    monkeypatch.delenv("ALLOWED_EMAILS", raising=False)
-    db.client.cache_clear()
-    requests.delete(f"http://{emulator}/emulator/v1/projects/demo-tests/databases/(default)/documents",
+def emulator():
+    host = os.environ.get("FIRESTORE_EMULATOR_HOST")
+    assert host, "Run the tests against the emulator, never real data"
+    return host
+
+
+def documents(project):
+    return f"http://{emulator()}/v1/projects/{project}/databases/(default)/documents"
+
+
+def wipe(project):
+    requests.delete(f"http://{emulator()}/emulator/v1/projects/{project}/databases/(default)/documents",
                     timeout=10).raise_for_status()
+
+
+@pytest.fixture
+def store(monkeypatch):
+    project = "demo-tests"  # separate from the local app's data
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", project)
+    db.client.cache_clear()
+    wipe(project)
     rows = candles([100 + i % 7 + i * 0.1 for i in range(260)])
-    monkeypatch.setattr(market, "history", lambda s: rows)
-    monkeypatch.setattr(market, "histories", lambda symbols: {s: rows for s in symbols})
+    monkeypatch.setattr(market, "histories", lambda symbols, period="1y": {s: rows for s in symbols})
     monkeypatch.setattr(market, "profile", lambda s: None if s == "NOPE" else {
         "symbol": s, "name": f"{s} Inc.", "sector": "Technology", "industry": "Chips",
         "exchange": "NasdaqGS", "currency": "USD"})
-    monkeypatch.setattr(news, "company_news", lambda name, symbol: [])
-    with TestClient(app) as test_client:
-        yield test_client
+    monkeypatch.setattr(market, "sector_universe",
+                        lambda sector: [{"symbol": sector[:3].upper(), "name": sector}])
+    monkeypatch.setattr(market, "sector_leaders",
+                        lambda sector, period: [{"symbol": sector[:3].upper(), "change": 1.0}])
+    monkeypatch.setattr(news, "company_news", lambda name, symbol, since=None: [])
+    yield db.client()
     db.client.cache_clear()
 
 
-def test_add_list_remove(client):
-    added = client.post("/api/companies", json={"symbol": " nvda "})
-    assert added.status_code == 201
-    assert added.json()["symbol"] == "NVDA"
-    assert client.post("/api/companies", json={"symbol": "NVDA"}).status_code == 409
-    assert client.post("/api/companies", json={"symbol": "NOPE"}).status_code == 404
-    assert client.post("/api/companies", json={"symbol": "a b"}).status_code == 422
-    listed = client.get("/api/companies").json()
-    assert listed[0]["sector"] == "Technology" and listed[0]["year_change"] is not None
-    assert client.delete(f"/api/companies/{listed[0]['id']}").status_code == 204
-    assert client.get("/api/companies").json() == []
+def add(store, key, symbol, sector):
+    store.collection("companies").document(key).set(
+        {"key": key, "symbol": symbol, "name": key, "sector": sector})
 
 
-def test_private_company_has_starter_dependencies(client):
-    company = client.post("/api/companies", json={"name": "Anthropic"}).json()
-    assert company["is_private"] == 1 and company["sector"] == "Private"
-    assert client.get(f"/api/companies/{company['id']}/analysis").json()["candles"] == []
-    links = client.get(f"/api/companies/{company['id']}/dependencies").json()["links"]
-    assert "NVDA" in {link["symbol"] for link in links}
-    # A removed starter link stays removed after a restart.
-    client.delete(f"/api/dependencies/{links[0]['id']}")
+def result(collection, document):
+    return json.loads(db.read(collection, document)["json"])
+
+
+def test_job_publishes_results(store, capsys):
+    add(store, "NVDA", "NVDA", "Pending")
+    add(store, "ANTHROPIC", None, "Private")
+    add(store, "NOPE", "NOPE", "Pending")
+    store.collection("analysis").document("removed").set({"json": "{}"})
+    assert job.main() == 0
+    assert db.read("companies", "NVDA")["sector"] == "Technology"
+    assert db.read("companies", "NOPE")["sector"] == "Not found"
+    assert len(result("analysis", "NVDA")["candles"]) == archive.VIEW_DAYS
+    assert result("analysis", "ANTHROPIC")["candles"] == []
+    assert "NVDA" in {link["symbol"] for link in result("deps", "ANTHROPIC")["links"]}
+    assert db.read("analysis", "removed") is None
+    assert {c["symbol"] for c in result("meta", "directory")} >= {"TEC", "ENE"}
+    # Public logs must not reveal the list.
+    output = capsys.readouterr().out
+    assert "NVDA" not in output and "ANTHROPIC" not in output.upper()
+
+
+def test_removed_starter_link_stays_removed(store):
     db.init()
-    again = client.get(f"/api/companies/{company['id']}/dependencies").json()["links"]
-    assert len(again) == len(links) - 1
+    before = db.read_all("dependencies")
+    store.collection("dependencies").document(before[0]["id"]).delete()
+    db.init()
+    assert len(db.read_all("dependencies")) == len(before) - 1
 
 
-def test_add_dependency(client):
-    company = client.post("/api/companies", json={"symbol": "MSFT"}).json()
-    url = f"/api/companies/{company['id']}/dependencies"
-    assert client.post(url, json={"symbol": "CEG", "category": "Energy"}).status_code == 201
-    assert client.post(url, json={"symbol": "MSFT", "category": "x"}).status_code == 422
-    assert client.get(url).json()["links"][0]["correlation"] == 1.0
+def test_database_rules():
+    """Only addresses in "allowed" can use the app, and results are read only."""
+    auth_host = emulator().split(":")[0] + ":9099"
+
+    def sign_in(email):
+        claims = json.dumps({"sub": email, "email": email, "email_verified": True})
+        response = requests.post(
+            f"http://{auth_host}/identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=x",
+            json={"postBody": f"id_token={claims}&providerId=google.com",
+                  "requestUri": "http://localhost", "returnSecureToken": True}, timeout=10)
+        return {"Authorization": f"Bearer {response.json()['idToken']}"}
+
+    admin = {"Authorization": "Bearer owner"}
+    body = {"fields": {"name": {"stringValue": "x"}}}
+    # Only touch documents made for this test: the local app's list lives in the same project.
+    requests.patch(f"{documents(PROJECT)}/allowed/rules-me@example.com", json={"fields": {}},
+                   headers=admin, timeout=10).raise_for_status()
+    mine, other = sign_in("rules-me@example.com"), sign_in("rules-you@example.com")
+
+    def status(method, path, headers):
+        return requests.request(method, f"{documents(PROJECT)}/{path}", headers=headers,
+                                json=body if method == "PATCH" else None, timeout=10).status_code
+
+    assert status("PATCH", "companies/rules-test", mine) == 200
+    assert status("GET", "companies/rules-test", mine) == 200
+    assert status("GET", "companies/rules-test", other) == 403
+    assert status("GET", "companies/rules-test", {}) == 403
+    assert status("PATCH", "companies/rules-test", other) == 403
+    assert status("PATCH", "analysis/a", mine) == 403
+    assert status("PATCH", "allowed/rules-you@example.com", mine) == 403
+    for path in ("companies/rules-test", "allowed/rules-me@example.com"):
+        requests.delete(f"{documents(PROJECT)}/{path}", headers=admin, timeout=10).raise_for_status()
 
 
 def test_sentiment():
@@ -95,8 +145,7 @@ def test_feed_parsing():
            b"<link>https://example.com/a</link><pubDate>Mon, 05 Jan 2026 15:00:00 GMT</pubDate>"
            b"</item><item><title>Bad link</title><link>javascript:alert(1)</link>"
            b"<pubDate>Mon, 05 Jan 2026 15:00:00 GMT</pubDate></item></channel></rss>")
-    items = news.parse_feed(xml)
-    assert [i["title"] for i in items] == ["Big news"]
+    assert [i["title"] for i in news.parse_feed(xml)] == ["Big news"]
 
 
 def test_trading_day_alignment():
@@ -126,21 +175,45 @@ def test_indicators():
     assert analysis.projection(rising[:10]) == []
 
 
-def test_sign_in_is_enforced(client, monkeypatch):
-    monkeypatch.setenv("ALLOWED_EMAILS", "me@example.com")
-    accounts = {"mine": "me@example.com", "other": "you@example.com"}
-    monkeypatch.setattr(auth, "verify",
-                        lambda token: {"email": accounts[token], "email_verified": True})
-    bearer = lambda token: {"Authorization": f"Bearer {token}"}
-    assert client.get("/api/companies").status_code == 401
-    assert client.get("/api/companies", headers=bearer("junk")).status_code == 401
-    assert client.get("/api/companies", headers=bearer("other")).status_code == 403
-    assert client.get("/api/companies", headers=bearer("mine")).status_code == 200
-    assert client.get("/api/config").json()["auth"] is True
+def headline(title, day):
+    return {"title": title, "published": f"{day}T12:00:00+00:00", "score": 0.5,
+            "label": "positive", "source": "Wire", "link": "https://example.com"}
 
 
-def test_cloud_run_without_allowed_list_is_closed(client, monkeypatch):
-    monkeypatch.setenv("K_SERVICE", "stock-watcher")
-    monkeypatch.setattr(auth, "verify",
-                        lambda token: {"email": "me@example.com", "email_verified": True})
-    assert client.get("/api/companies", headers={"Authorization": "Bearer t"}).status_code == 403
+def test_only_new_data_is_downloaded(store, monkeypatch):
+    rows = candles([100 + i for i in range(300)],
+                   start=datetime.now(timezone.utc).date() - timedelta(days=400))
+    calls = []
+
+    def download(symbols, period="1y"):
+        calls.append(period)
+        return {s: rows[:280] if period == "1y" else rows[-30:] for s in symbols}
+
+    monkeypatch.setattr(market, "histories", download)
+    assert len(archive.price_histories(["ABC"])["ABC"]) == archive.VIEW_DAYS
+    updated = archive.price_histories(["ABC"])["ABC"]
+    assert calls == ["1y", "1mo"] and updated[-1] == rows[-1]
+    assert len(result("history", "ABC")) == 300  # older days are kept
+
+    asked = []
+    monkeypatch.setattr(news, "company_news", lambda name, symbol, since=None:
+                        asked.append(since) or [headline(f"News {len(asked)}", "2026-12-01")])
+    items, fetched = archive.company_headlines("c1", "Abc", "ABC")
+    db.publish("news", "c1", {"items": items, "fetched": fetched})
+    items, _ = archive.company_headlines("c1", "Abc", "ABC")
+    assert asked[0] is None and asked[1].isoformat() == fetched
+    assert sorted(i["title"] for i in items) == ["News 1", "News 2"]
+
+
+def test_adjusted_prices_trigger_a_full_download():
+    stored = candles([100, 101, 102, 103])
+    split = [{**r, "close": r["close"] / 10} for r in stored]
+    assert archive.merge_prices(stored, split) is None
+    assert archive.merge_prices(stored, stored[-2:]) == stored
+
+
+def test_news_windows():
+    today = date(2026, 12, 29)
+    assert news.windows(today, date(2026, 12, 28)) == [(date(2026, 12, 28), date(2026, 12, 30))]
+    year = news.windows(today)
+    assert len(year) == 12 and year[0][1] == date(2026, 12, 30)

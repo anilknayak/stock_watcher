@@ -11,81 +11,81 @@ and with the companies that depend on each other.
 | Sectors | Your stocks grouped by sector. 🔍 opens the best performers of a sector (1m, 3m, 6m, 1y) so you can select and add them. |
 | Analyse | One year candlestick chart with patterns, line chart with news-mood icons, headline sentiment, a 30-day range projection and the dependent companies. |
 
-## How it is hosted
+## How it works (free Spark plan)
 
-Firebase Hosting → Cloud Run (the Docker image in this repo) → Firestore, all in the Firebase
-project `stock-watcher-5f27c`. It is separate from every other project, so it shares no data
-with them. Sign-in is with Google, limited to the addresses in `ALLOWED_EMAILS`.
+```
+GitHub Actions (when you click Refresh) ── fetches prices and news ──▶ Firestore
+Browser ◀── page from Firebase Hosting ── reads and edits ──▶ Firestore
+```
 
-Your data is in the
-[Firebase console](https://console.firebase.google.com/project/stock-watcher-5f27c/firestore)
-under the `companies` and `dependencies` collections.
+Past prices and headlines are stored, so each run downloads only what is new (a split or
+dividend triggers one full price download). Headlines are searchable on the Analyse screen.
 
-## One-time setup (project owner)
+Everything is in the Firebase project `stock-watcher-5f27c`, separate from every other
+project. Nothing runs on a schedule: **⟳ Refresh data** in the app fetches everything from the
+last run up to today, and takes a few minutes. A stock you just added has no charts until then.
+The first click asks for a fine-grained GitHub token (this repository only, **Actions: Read and
+write**), which stays in your browser. You can also use Actions → **Refresh data** →
+**Run workflow**.
 
-1. [Upgrade the project to Blaze](https://console.firebase.google.com/project/stock-watcher-5f27c/usage/details)
-   (Cloud Run needs it) and set a budget alert.
-2. [Turn on Google sign-in](https://console.firebase.google.com/project/stock-watcher-5f27c/authentication/providers):
-   Get started → Google → Enable.
-3. In [Cloud Shell](https://shell.cloud.google.com) run:
+## One-time setup
 
-   ```bash
-   git clone https://github.com/anilknayak/stock_watcher.git && bash stock_watcher/scripts/setup-gcp.sh
-   ```
-
-4. In GitHub → Settings → Secrets and variables → Actions, add the secret `ALLOWED_EMAILS`
-   (your Google address; separate several with commas). Do not commit it: this repo is public.
+1. [Turn on Google sign-in](https://console.firebase.google.com/project/stock-watcher-5f27c/authentication/providers). ✅ done
+2. Say who may sign in: in [Firestore](https://console.firebase.google.com/project/stock-watcher-5f27c/firestore)
+   start a collection `allowed` and add a document whose **ID is your Google address**
+   (no fields needed).
+3. In [Google Cloud IAM](https://console.cloud.google.com/iam-admin/iam?project=stock-watcher-5f27c),
+   edit the `firebase-adminsdk-…` account and add the role **Firebase Admin**, so it can deploy.
+4. [Generate a private key](https://console.firebase.google.com/project/stock-watcher-5f27c/settings/serviceaccounts/adminsdk)
+   and paste the whole file into a new GitHub secret named `FIREBASE_SERVICE_ACCOUNT`
+   ([New secret](https://github.com/anilknayak/stock_watcher/settings/secrets/actions/new)).
+   Then delete the downloaded file. Never commit it.
 
 ## Deploy a version
 
-Publish a GitHub release with a tag such as `v1.0.0`. The workflow tests, builds and deploys
-it, and the UI header shows `v1.0.0`. The app is then at
-https://stock-watcher-5f27c.web.app.
+Publish a GitHub release with a tag such as `v1.0.0`. The workflow tests and deploys it, and
+the header shows `v1.0.0`. The app is at https://stock-watcher-5f27c.web.app.
+Then click **⟳ Refresh data** once.
 
-To roll back, open the Actions tab, run "Deploy on release" and choose an older tag.
+To roll back, run **Deploy on release** from the Actions tab and choose an older tag.
+
+## TODO later: upgrade to Blaze
+
+- [ ] When you want live data (prices fetched as you click, charts as soon as you add a
+  stock), [upgrade to Blaze](https://console.firebase.google.com/project/stock-watcher-5f27c/usage/details),
+  set a budget alert, and move the fetching to a Cloud Run service. The first version of
+  this repo (pull request #1) has that server.
 
 ## Run locally (optional)
 
-Needs Docker. Local runs use a throwaway Firestore emulator with no sign-in, never your
-deployed data, and forget everything when stopped.
+Needs Docker. Uses the Firebase emulators, never your deployed data.
 
 ```bash
 docker compose up --build -d
 ```
 
-Open http://localhost:8050 (`PORT=9000` changes the port). Stop with `docker compose down`.
+Then fetch data (this also lets the local test account in):
+
+```bash
+docker compose run --rm --build job
+```
+
+Open http://localhost:8050 and click "Sign in with Google" (no real account is used). Run the
+job again after adding stocks. Stop with `docker compose down`; your local list is kept in
+`.emulator-data/`.
 
 ## Tests
 
 ```bash
-docker compose --profile test run --rm --build test
+docker compose run --rm --build test
 ```
 
-## Where the data comes from
+## Good to know
 
-- Prices and company details: Yahoo Finance through the unofficial `yfinance` library.
-- Headlines: Google News RSS.
-
-Both are free, need no key, and can change or rate-limit without notice (cloud servers are
-limited more often than home connections). They are meant for personal use.
-
-## Limits
-
-- Sentiment is scored from headlines only, with VADER plus finance words. It misreads some.
-- A headline on the same day as a price move does not show that it caused the move.
-- The projection extends last year's drift and volatility. It does not predict events.
+- Prices come from Yahoo Finance (unofficial `yfinance` library) and headlines from Google
+  News RSS. Both are free and can change or rate-limit without notice.
+- The repository is public, so are its Actions logs. The job logs counts only.
+- Sentiment is scored from headlines only and misreads some. A headline on the same day as a
+  price move does not show that it caused it. The projection is not a prediction of events.
 - Starter dependency links are hand-written and may be incomplete or out of date.
 - Nothing here is investment advice.
-
-## Layout
-
-```
-app/main.py       API
-app/auth.py       Google sign-in check
-app/db.py         Firestore and cache
-app/market.py     Yahoo Finance
-app/news.py       headlines and sentiment
-app/analysis.py   patterns, indicators, news alignment, projection
-app/seeds.py      starter dependency links
-app/static/       UI (plain HTML, CSS, JavaScript)
-```

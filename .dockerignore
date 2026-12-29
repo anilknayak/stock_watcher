@@ -1,6 +1,6 @@
 .git
 .github
-hosting
-scripts
+.emulator-data
+web
 __pycache__
 .claude

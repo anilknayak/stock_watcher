@@ -1,4 +1,27 @@
-"use strict";
+const SDK = "https://www.gstatic.com/firebasejs/12.6.0";
+const SECTORS = [
+  "Technology", "Communication Services", "Consumer Cyclical", "Consumer Defensive", "Energy",
+  "Utilities", "Financial Services", "Healthcare", "Industrials", "Basic Materials", "Real Estate",
+];
+const LOCAL = ["localhost", "127.0.0.1"].includes(location.hostname);
+const TICKER = /^[A-Z0-9^][A-Z0-9.\-=]{0,19}$/;
+
+let fs = null;  // the Firestore SDK
+let database = null;
+
+// ---------- Data ----------
+
+const ref = (...path) => fs.doc(database, ...path);
+const readAll = async (name) =>
+  (await fs.getDocs(fs.collection(database, name))).docs.map((d) => ({ ...d.data(), id: d.id }));
+
+// Results saved by the refresh job: one JSON string per document.
+async function readResult(collection, id) {
+  const snapshot = await fs.getDoc(ref(collection, id));
+  return snapshot.exists() ? JSON.parse(snapshot.data().json) : null;
+}
+
+const WAITING = "Waiting for the next data refresh. New additions get data when the refresh job next runs.";
 
 const $ = (selector) => document.querySelector(selector);
 
@@ -8,20 +31,6 @@ function el(tag, props = {}, ...children) {
   Object.assign(node, props);
   node.append(...children.filter((c) => c !== null && c !== undefined && c !== false));
   return node;
-}
-
-let currentUser = null;  // set when the deployed app requires Google sign-in
-
-async function api(path, options = {}) {
-  const headers = options.body ? { "Content-Type": "application/json" } : {};
-  if (currentUser) headers.Authorization = `Bearer ${await currentUser.getIdToken()}`;
-  const response = await fetch("/api" + path, { ...options, headers });
-  if (response.status === 204) return null;
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(typeof data.detail === "string" ? data.detail : "Request failed");
-  }
-  return data;
 }
 
 let toastTimer;
@@ -57,16 +66,35 @@ function openAnalysis(id) {
 const state = { companies: [], selected: null };
 
 async function loadCompanies() {
-  state.companies = await api("/companies");
+  const companies = await readAll("companies");
+  await Promise.all(companies.map(async (c) => {
+    const data = await readResult("analysis", c.id);
+    c.price = data?.candles.at(-1)?.close ?? null;
+    c.day_change = data?.day_change ?? null;
+    c.month_change = data?.changes["1m"] ?? null;
+    c.year_change = data?.changes["1y"] ?? null;
+  }));
+  state.companies = companies.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 // ---------- Entry ----------
 
-async function addCompany(body, button) {
+const companyId = (key) => encodeURIComponent(key).replaceAll(".", "%2E");
+
+async function createCompany({ symbol = null, name, sector }) {
+  const key = symbol || name.toUpperCase();
+  const target = ref("companies", companyId(key));
+  if ((await fs.getDoc(target)).exists()) throw new Error(`${name} is already in your list`);
+  await fs.setDoc(target, {
+    key, symbol, name, sector, industry: "", exchange: "", currency: "", is_private: symbol ? 0 : 1,
+  });
+}
+
+async function addCompany(company, button) {
   if (button) button.disabled = true;
   try {
-    const company = await api("/companies", { method: "POST", body: JSON.stringify(body) });
-    toast(`Added ${company.name} (${company.sector})`);
+    await createCompany(company);
+    toast(`Added ${company.name}`);
     await loadCompanies();
     renderStocks();
   } catch (error) {
@@ -75,31 +103,38 @@ async function addCompany(body, button) {
   }
 }
 
+let directory = null;
+
 $("#search-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const query = $("#search-input").value.trim();
   const box = $("#search-results");
-  box.replaceChildren(el("p", { className: "muted", textContent: "Searching…" }));
-  let results = [];
-  let failure = null;
-  try {
-    results = await api(`/search?q=${encodeURIComponent(query)}`);
-  } catch (error) {
-    failure = error.message;
-  }
+  directory ??= await readResult("meta", "directory");
+  const needle = query.toLowerCase();
+  const symbol = query.toUpperCase();
+  const results = (directory || [])
+    .filter((c) => c.symbol.toLowerCase() === needle || c.name.toLowerCase().includes(needle))
+    .sort((a, b) => (b.symbol === symbol) - (a.symbol === symbol))
+    .slice(0, 10);
   const rows = results.map((r) => {
     const button = el("button", { textContent: "Add" });
-    button.onclick = () => addCompany({ symbol: r.symbol }, button);
-    return el("tr", {}, td(el("strong", { textContent: r.symbol })), td(r.name),
-      td(r.sector || "—"), td(r.exchange), td(button));
+    button.onclick = () => addCompany(r, button);
+    return el("tr", {}, td(el("strong", { textContent: r.symbol })), td(r.name), td(r.sector), td(button));
   });
+  const extra = [];
+  if (TICKER.test(symbol) && !results.some((r) => r.symbol === symbol)) {
+    const button = el("button", { className: "ghost", textContent: `Add “${symbol}” as a ticker (details arrive with the next refresh)` });
+    button.onclick = () => addCompany({ symbol, name: symbol, sector: "Pending" }, button);
+    extra.push(button);
+  }
   const privateButton = el("button", { className: "ghost", textContent: `Add “${query}” as a private company (not listed on a stock exchange)` });
-  privateButton.onclick = () => addCompany({ name: query }, privateButton);
+  privateButton.onclick = () => addCompany({ name: query, sector: "Private" }, privateButton);
   box.replaceChildren(
-    failure ? el("p", { className: "down", textContent: failure })
-      : rows.length ? table([["Ticker"], ["Company"], ["Sector"], ["Exchange"], [""]], rows)
-        : el("p", { className: "muted", textContent: "No listed company matched." }),
-    privateButton);
+    rows.length ? table([["Ticker"], ["Company"], ["Sector"], [""]], rows)
+      : el("p", { className: "muted", textContent: directory
+        ? "Not in the list of large US companies."
+        : "The company list is built by the first data refresh." }),
+    ...extra, privateButton);
 });
 
 function renderStocks() {
@@ -108,7 +143,7 @@ function renderStocks() {
     remove.onclick = async (event) => {
       event.stopPropagation();
       if (!confirm(`Remove ${c.name} from your list?`)) return;
-      await api(`/companies/${c.id}`, { method: "DELETE" });
+      await fs.deleteDoc(ref("companies", c.id));
       await loadCompanies();
       renderStocks();
     };
@@ -170,10 +205,13 @@ async function loadLeaders() {
     return button;
   }));
   $("#add-selected").disabled = true;
-  $("#leader-list").replaceChildren(el("p", { className: "muted", textContent: "Ranking the sector… the first search can take up to a minute." }));
+  $("#leader-list").replaceChildren(el("p", { className: "muted", textContent: "Loading…" }));
   let leaders;
   try {
-    leaders = await api(`/sectors/leaders?sector=${encodeURIComponent(dialogSector)}&period=${dialogPeriod}`);
+    const ranked = await readResult("sectors", dialogSector);
+    if (!ranked) throw new Error("Sector rankings are built by the first data refresh of the day.");
+    const owned = new Set(state.companies.map((c) => c.symbol));
+    leaders = ranked[dialogPeriod].map((c) => ({ ...c, in_list: owned.has(c.symbol) }));
   } catch (error) {
     if (request === leaderRequest) $("#leader-list").replaceChildren(el("p", { className: "down", textContent: error.message }));
     return;
@@ -198,11 +236,13 @@ $("#sector-search").onclick = () => openSectorDialog($("#sector-select").value);
 $("#dialog-close").onclick = () => $("#sector-dialog").close();
 $("#add-selected").onclick = async () => {
   const symbols = [...document.querySelectorAll("#leader-list input:checked:not(:disabled)")].map((b) => b.value);
+  const ranked = await readResult("sectors", dialogSector);
   $("#add-selected").disabled = true;
   const failed = [];
   for (const symbol of symbols) {
     try {
-      await api("/companies", { method: "POST", body: JSON.stringify({ symbol }) });
+      const { name } = ranked[dialogPeriod].find((c) => c.symbol === symbol);
+      await createCompany({ symbol, name, sector: dialogSector });
     } catch {
       failed.push(symbol);
     }
@@ -246,6 +286,7 @@ function clearAnalysis() {
     $(id).replaceChildren();
   }
   $("#dependency-chart").hidden = true;
+  $("#news-search").hidden = true;
 }
 
 let lineSeries = null;
@@ -256,7 +297,7 @@ function drawPrices(data) {
   $("#summary").replaceChildren(
     stat("Sector", data.company.sector),
     ...(last ? [
-      stat("Last", `${money(last.close)} ${data.company.currency}`),
+      stat("Last", `${money(last.close)} ${data.company.currency || ""}`),
       ...Object.entries(data.changes).map(([p, v]) => stat(p, pct(v))),
       stat("RSI 14", data.rsi === null ? "—" : String(data.rsi)),
     ] : []));
@@ -360,12 +401,23 @@ function drawEvents(events) {
 function drawNews(data) {
   $("#news-counts").replaceChildren(...Object.entries(data.counts).map(([label, n]) =>
     el("span", { className: "chip", textContent: `${face(label)} ${n} ${label}` })));
-  $("#news-list").replaceChildren(data.items.length
-    ? table([[""], ["Date"], ["Headline"], ["Score", true]], data.items.map((i) =>
+  const search = $("#news-search");
+  search.hidden = false;
+  search.value = "";
+  search.oninput = () => listNews(data.items, search.value.trim().toLowerCase());
+  listNews(data.items, "");
+}
+
+function listNews(items, query) {
+  const matches = items.filter((i) =>
+    `${i.published.slice(0, 10)} ${i.title} ${i.source}`.toLowerCase().includes(query));
+  $("#news-list").replaceChildren(matches.length
+    ? table([[""], ["Date"], ["Headline"], ["Score", true]], matches.slice(0, 100).map((i) =>
       el("tr", {}, td(face(i.label)), td(i.published.slice(0, 10)),
         td(el("span", {}, headlineLink(i), el("span", { className: "muted small", textContent: ` ${i.source}` }))),
         td(i.score.toFixed(2), true))))
-    : el("p", { className: "muted", textContent: "No headlines found." }));
+    : el("p", { className: "muted", textContent: "No headlines found." }),
+    el("p", { className: "muted small", textContent: `Showing ${Math.min(matches.length, 100)} of ${matches.length} (${items.length} stored).` }));
 }
 
 const COLORS = ["#e6550d", "#31a354", "#756bb1", "#d6409f", "#0e9aa7", "#b8860b", "#8c564b", "#6b8e23", "#dc143c", "#4682b4", "#9acd32", "#ff8c00"];
@@ -406,8 +458,9 @@ function drawDependencies(data, company) {
     const remove = el("button", { className: "ghost", textContent: "✕", title: "Remove link" });
     remove.onclick = async () => {
       if (!confirm(`Remove the link to ${l.name}?`)) return;
-      await api(`/dependencies/${l.id}`, { method: "DELETE" });
-      loadAnalysis();
+      await fs.deleteDoc(ref("dependencies", l.id));
+      toast("Link removed. The table updates with the next data refresh.");
+      remove.closest("tr").remove();
     };
     toggle(l, box.checked);
     return el("tr", {}, td(box),
@@ -440,35 +493,39 @@ async function loadAnalysis() {
   select.value = company.id;
 
   const status = $("#analysis-status");
-  status.textContent = company.symbol ? "Loading prices…" : "Private company: no share price, showing news and dependent companies.";
+  status.textContent = company.symbol ? "Loading…" : "Private company: no share price, showing news and dependent companies.";
   const current = () => request === analysisRequest;
   const fail = (selector) => (error) => {
     if (current()) $(selector).replaceChildren(el("p", { className: "down", textContent: error.message }));
   };
 
   try {
-    const data = await api(`/companies/${company.id}/analysis`);
+    const data = await readResult("analysis", company.id);
     if (!current()) return;
-    drawPrices(data);
+    if (!data) {
+      status.textContent = WAITING;
+      return;
+    }
+    drawPrices({ ...data, company });
     if (company.symbol) status.textContent = data.candles.length ? "" : "No price history available for this ticker.";
   } catch (error) {
-    if (!current()) return;
-    status.textContent = error.message;
+    if (current()) status.textContent = error.message;
+    return;
   }
 
-  $("#news-list").replaceChildren(el("p", { className: "muted", textContent: "Reading a year of headlines…" }));
-  $("#dependency-table").replaceChildren(el("p", { className: "muted", textContent: "Loading dependent companies…" }));
   try {
-    const data = await api(`/companies/${company.id}/news`);
+    const data = await readResult("news", company.id);
     if (!current()) return;
-    drawNews(data);
-    drawEvents(data.events);
+    if (data) {
+      drawNews(data);
+      drawEvents(data.events);
+    }
   } catch (error) {
     fail("#news-list")(error);
   }
   try {
-    const data = await api(`/companies/${company.id}/dependencies`);
-    if (current()) drawDependencies(data, company);
+    const data = await readResult("deps", company.id);
+    if (current() && data) drawDependencies(data, company);
   } catch (error) {
     fail("#dependency-table")(error);
   }
@@ -483,16 +540,83 @@ $("#dependency-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!state.selected) return toast("Add a company first");
   const form = event.target;
+  const values = Object.fromEntries(new FormData(form));
+  const symbol = values.symbol.trim().toUpperCase();
+  const company = state.companies.find((c) => c.id === state.selected);
+  if (!TICKER.test(symbol) || symbol === company.symbol) return toast("Enter a different, valid ticker");
   try {
-    await api(`/companies/${state.selected}/dependencies`, {
-      method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(form))),
+    await fs.setDoc(ref("dependencies", companyId(`${company.key}|${symbol}`)), {
+      parent_key: company.key, symbol, name: "", category: values.category.trim(),
+      relationship: values.relationship.trim(), origin: "user",
     });
     form.reset();
-    loadAnalysis();
+    toast(`Linked ${symbol}. It appears with the next data refresh.`);
   } catch (error) {
     toast(error.message);
   }
 });
+
+// ---------- Refresh ----------
+
+const WORKFLOW = "https://api.github.com/repos/anilknayak/stock_watcher/actions/workflows/refresh-data.yml/dispatches";
+const TOKEN = "github-token";
+let refreshTimer = null;
+
+function refreshDone(message) {
+  clearTimeout(refreshTimer);
+  refreshTimer = null;
+  $("#refresh").disabled = false;
+  if (message) toast(message);
+}
+
+async function startRefresh() {
+  if (LOCAL) return toast("Running locally: use “docker compose run --rm job”");
+  const token = localStorage.getItem(TOKEN);
+  if (!token) return $("#token-dialog").showModal();
+  $("#refresh").disabled = true;
+  try {
+    const response = await fetch(WORKFLOW, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" },
+      body: JSON.stringify({ ref: "main" }),
+    });
+    if ([401, 403, 404].includes(response.status)) {
+      localStorage.removeItem(TOKEN);
+      throw new Error("GitHub refused the token. Click Refresh to enter a new one.");
+    }
+    if (!response.ok) throw new Error(`GitHub could not start the refresh (${response.status})`);
+    toast("Refresh started. This takes a few minutes.");
+    refreshTimer = setTimeout(() => refreshDone("No new data yet. Check the Actions tab on GitHub."), 15 * 60 * 1000);
+  } catch (error) {
+    refreshDone(error.message);
+  }
+}
+
+$("#refresh").onclick = startRefresh;
+$("#token-dialog").addEventListener("close", () => {
+  const token = $("#token-input").value.trim();
+  $("#token-input").value = "";
+  if ($("#token-dialog").returnValue === "save" && token) {
+    localStorage.setItem(TOKEN, token);
+    startRefresh();
+  }
+});
+
+// The job stamps meta/status when it finishes; redraw the open screen when that changes.
+function watchRefresh() {
+  let last;
+  fs.onSnapshot(ref("meta", "status"), (status) => {
+    const updated = status.data()?.updated?.toDate();
+    $("#updated").textContent = updated ? `Data refreshed ${updated.toLocaleString()}` : "Data not refreshed yet";
+    const stamp = updated?.getTime() ?? 0;
+    if (last !== undefined && stamp !== last) {
+      directory = null;
+      refreshDone("Data updated");
+      route();
+    }
+    last = stamp;
+  });
+}
 
 // ---------- Navigation ----------
 
@@ -514,58 +638,65 @@ async function route() {
   if (view === "analyse") loadAnalysis();
 }
 
+let started = false;
+
 async function start() {
   try {
-    const sectors = await api("/sectors");
-    $("#sector-select").replaceChildren(...sectors.map((s) => el("option", { value: s, textContent: s })));
+    await loadCompanies();
   } catch (error) {
-    // For example a Google account that is not on the allowed list.
-    $("#signin-message").textContent = error.message;
+    // The database rules refuse accounts that are not on the allowed list.
+    $("#signin-message").textContent = error.code === "permission-denied"
+      ? "This account is not allowed to use this app." : error.message;
     $("#signin").hidden = false;
     $("#app").hidden = true;
     return;
   }
+  started = true;
+  $("#sector-select").replaceChildren(...SECTORS.map((s) => el("option", { value: s, textContent: s })));
   $("#signin").hidden = true;
   $("#app").hidden = false;
   window.addEventListener("hashchange", route);
   route();
-}
-
-async function setUpSignIn() {
-  const sdk = "https://www.gstatic.com/firebasejs/12.6.0";
-  const [{ initializeApp }, auth] = await Promise.all([
-    import(`${sdk}/firebase-app.js`), import(`${sdk}/firebase-auth.js`),
-  ]);
-  // Served automatically by Firebase Hosting for this project.
-  const settings = await (await fetch("/__/firebase/init.json")).json();
-  const session = auth.getAuth(initializeApp(settings));
-  $("#signin-button").onclick = () => auth.signInWithPopup(session, new auth.GoogleAuthProvider())
-    .catch((error) => { $("#signin-message").textContent = error.message; });
-  $("#signout").onclick = async () => {
-    await auth.signOut(session);
-    location.reload();
-  };
-  let started = false;
-  auth.onAuthStateChanged(session, (user) => {
-    currentUser = user;
-    $("#signout").hidden = !user;
-    $("#signin-button").hidden = Boolean(user);
-    if (user && !started) {
-      started = true;
-      start();
-    } else if (!user) {
-      $("#signin").hidden = false;
-      $("#app").hidden = true;
-    }
-  });
+  watchRefresh();
 }
 
 (async () => {
   try {
-    const config = await api("/config");
-    $("#version").textContent = /^\d/.test(config.version) ? `v${config.version}` : config.version;
-    if (config.auth) await setUpSignIn();
-    else await start();
+    const { version } = await (await fetch("version.json", { cache: "no-store" })).json();
+    $("#version").textContent = /^\d/.test(version) ? `v${version}` : version;
+    const [{ initializeApp }, auth, store] = await Promise.all(
+      ["app", "auth", "firestore"].map((part) => import(`${SDK}/firebase-${part}.js`)));
+    // On Firebase Hosting the project settings are served automatically.
+    const settings = LOCAL
+      ? { apiKey: "local", projectId: "demo-stock-watcher", authDomain: "localhost" }
+      : await (await fetch("/__/firebase/init.json")).json();
+    const app = initializeApp(settings);
+    const session = auth.getAuth(app);
+    fs = store;
+    database = store.getFirestore(app);
+    if (LOCAL) {
+      auth.connectAuthEmulator(session, `http://${location.hostname}:9099`, { disableWarnings: true });
+      store.connectFirestoreEmulator(database, location.hostname, 8080);
+    }
+    // Locally the emulator accepts a made-up Google account, so there is nothing to type.
+    $("#signin-button").onclick = () => (LOCAL
+      ? auth.signInWithCredential(session, auth.GoogleAuthProvider.credential(
+        '{"sub": "local-dev", "email": "dev@example.com", "email_verified": true}'))
+      : auth.signInWithPopup(session, new auth.GoogleAuthProvider())
+    ).catch((error) => { $("#signin-message").textContent = error.message; });
+    $("#signout").onclick = async () => {
+      await auth.signOut(session);
+      location.reload();
+    };
+    auth.onAuthStateChanged(session, (user) => {
+      $("#signout").hidden = !user;
+      $("#signin-button").hidden = Boolean(user);
+      if (user && !started) start();
+      else if (!user) {
+        $("#signin").hidden = false;
+        $("#app").hidden = true;
+      }
+    });
   } catch (error) {
     $("#signin-message").textContent = `Could not start the app: ${error.message}`;
     $("#signin").hidden = false;

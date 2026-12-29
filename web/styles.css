@@ -62,10 +62,11 @@ dialog { width: min(760px, 94vw); max-height: 85vh; border: 1px solid var(--line
 dialog::backdrop { background: rgb(0 0 0 / .5); }
 #leader-list { max-height: 52vh; overflow: auto; margin: 10px 0; }
 #dependency-form { margin-top: 12px; }
+#news-search { width: 100%; margin-top: 10px; }
 #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #222b3a;
          color: #fff; padding: 9px 16px; border-radius: 8px; display: none; z-index: 20; }
 #toast.show { display: block; }
 #signin { max-width: 420px; margin: 60px auto; text-align: center; }
-#signout { margin-left: auto; }
+#updated { margin-left: auto; }
 [hidden] { display: none !important; }
 #news-list td:nth-child(2), #event-list td:nth-child(2) { white-space: nowrap; }
