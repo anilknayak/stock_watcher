@@ -13,6 +13,7 @@ header { display: flex; flex-wrap: wrap; gap: 24px; align-items: center; padding
          background: var(--card); border-bottom: 1px solid var(--line); }
 h1 { font-size: 18px; margin: 0; }
 h2 { font-size: 15px; margin: 0 0 10px; }
+h3 { font-size: 13px; margin: 16px 0 6px; }
 nav { display: flex; gap: 4px; }
 nav a { padding: 6px 14px; border-radius: 6px; color: var(--muted); text-decoration: none; }
 nav a.active { background: var(--accent); color: #fff; }

@@ -1,5 +1,6 @@
 """News headlines (Google News RSS) scored with VADER plus finance vocabulary."""
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -77,14 +78,23 @@ def parse_feed(xml: bytes) -> list[dict]:
 
 
 def _fetch(query: str) -> list[dict]:
-    response = requests.get(
-        "https://news.google.com/rss/search",
-        params={"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"},
-        headers={"User-Agent": "Mozilla/5.0 (stock-watcher)"},
-        timeout=20,
-    )
-    response.raise_for_status()
-    return parse_feed(response.content)
+    for attempt in range(4):
+        try:
+            response = requests.get(
+                "https://news.google.com/rss/search",
+                params={"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"},
+                headers={"User-Agent": "Mozilla/5.0 (stock-watcher)"},
+                timeout=20,
+            )
+            response.raise_for_status()
+            return parse_feed(response.content)
+        except (requests.RequestException, ElementTree.ParseError) as error:
+            if attempt == 3:
+                # The status only: the address contains the company name, and logs are public.
+                status = getattr(getattr(error, "response", None), "status_code", None)
+                print(f"news request failed ({status or type(error).__name__})", flush=True)
+                raise
+            time.sleep(3 * 2 ** attempt)
 
 
 def windows(today: date, since: date | None = None) -> list[tuple[date, date]]:
@@ -110,7 +120,7 @@ def company_news(name: str, symbol: str | None, since: date | None = None) -> li
         except (requests.RequestException, ElementTree.ParseError):
             return None
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         batches = list(pool.map(fetch_window, windows(datetime.now(timezone.utc).date(), since)))
     if any(b is None for b in batches):
         # A gap would never be fetched again, so fail and retry the whole range next run.

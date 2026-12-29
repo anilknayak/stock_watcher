@@ -280,9 +280,10 @@ function newChart(selector) {
 }
 
 function clearAnalysis() {
+  dependencyChart = null;
   while (charts.length) charts.pop().remove();
   document.querySelectorAll(".news-markers").forEach((layer) => layer.remove());
-  for (const id of ["#summary", "#pattern-list", "#event-detail", "#event-list", "#news-counts", "#news-list", "#dependency-table"]) {
+  for (const id of ["#summary", "#pattern-list", "#event-detail", "#event-list", "#news-counts", "#news-list", "#dependency-table", "#dependency-suggestions"]) {
     $(id).replaceChildren();
   }
   $("#dependency-chart").hidden = true;
@@ -424,57 +425,103 @@ const COLORS = ["#e6550d", "#31a354", "#756bb1", "#d6409f", "#0e9aa7", "#b8860b"
 
 const rebase = (series) => series.map((p) => ({ time: p.time, value: (p.close / series[0].close) * 100 }));
 
-function drawDependencies(data, company) {
-  const links = data.links;
-  if (!links.length) {
-    $("#dependency-table").replaceChildren(el("p", { className: "muted", textContent: "No dependency links yet. Add the first one below." }));
-    return;
+let dependencyChart = null;
+
+function drawDependencies(data, company, links) {
+  if (dependencyChart) {
+    charts.splice(charts.indexOf(dependencyChart), 1);
+    dependencyChart.remove();
+    dependencyChart = null;
   }
-  $("#dependency-chart").hidden = false;
-  const chart = newChart("#dependency-chart");
+  const stocks = data?.stocks || {};
+  const monitored = [...links].sort((a, b) => a.category.localeCompare(b.category) || a.symbol.localeCompare(b.symbol));
+  const owned = new Set(monitored.map((l) => l.symbol));
+  const suggested = (data?.suggested || []).filter((s) => !owned.has(s.symbol));
+  const color = new Map(monitored.map((l, i) => [l.symbol, COLORS[i % COLORS.length]]));
+  const redraw = async () => drawDependencies(data, company,
+    await readLinks(company));
+
+  const monitor = async (suggestion, box) => {
+    box.disabled = true;
+    try {
+      await fs.setDoc(ref("dependencies", companyId(`${company.key}|${suggestion.symbol}`)), {
+        parent_key: company.key, ...suggestion, origin: "suggested",
+      });
+      await redraw();
+    } catch (error) {
+      toast(error.message);
+      box.disabled = false;
+    }
+  };
+
+  const picks = suggested.map((s) => {
+    const box = el("input", { type: "checkbox", ariaLabel: `Monitor ${s.symbol}` });
+    box.onchange = () => monitor(s, box);
+    const stock = stocks[s.symbol] || {};
+    return el("tr", {}, td(box),
+      td(el("span", {}, el("strong", { textContent: s.symbol }), el("div", { className: "muted small", textContent: s.name }))),
+      td(el("span", {}, s.category, el("div", { className: "muted small", textContent: s.relationship }))),
+      td(pct(stock.change_1m), true), td(pct(stock.change_1y), true));
+  });
+  $("#dependency-suggestions").replaceChildren(...(picks.length ? [
+    el("h3", { textContent: "Suggested: tick the ones to monitor" }),
+    table([["Monitor"], ["Stock"], ["Depends on it for"], ["1m", true], ["1y", true]], picks),
+  ] : []));
+
+  const charted = monitored.filter((l) => stocks[l.symbol]?.series.length);
+  $("#dependency-chart").hidden = !charted.length;
   const lines = new Map();
   const draw = (key, points, options) => {
-    const series = chart.addLineSeries({ lineWidth: 2, priceLineVisible: false, ...options });
+    const series = dependencyChart.addLineSeries({ lineWidth: 2, priceLineVisible: false, ...options });
     series.setData(rebase(points));
     lines.set(key, series);
   };
-  if (data.parent.length) draw("parent", data.parent, { color: "#4c7dff", lineWidth: 3, title: company.symbol });
-  const shown = new Set([...links].filter((l) => l.series.length)
-    .sort((a, b) => (b.change_1y ?? -Infinity) - (a.change_1y ?? -Infinity)).slice(0, 4).map((l) => l.symbol));
-  const color = new Map(links.map((l, i) => [l.symbol, COLORS[i % COLORS.length]]));
-  const toggle = (link, on) => {
-    if (on && !lines.has(link.symbol) && link.series.length) {
-      draw(link.symbol, link.series, { color: color.get(link.symbol), title: link.symbol });
-    } else if (!on && lines.has(link.symbol)) {
-      chart.removeSeries(lines.get(link.symbol));
-      lines.delete(link.symbol);
+  if (charted.length) {
+    dependencyChart = newChart("#dependency-chart");
+    if (data.parent.length) draw("parent", data.parent, { color: "#4c7dff", lineWidth: 4, title: company.symbol });
+  }
+  const toggle = (symbol, on) => {
+    if (on && !lines.has(symbol)) {
+      draw(symbol, stocks[symbol].series, { color: color.get(symbol), title: symbol });
+    } else if (!on && lines.has(symbol)) {
+      dependencyChart.removeSeries(lines.get(symbol));
+      lines.delete(symbol);
     }
-    chart.timeScale().fitContent();
+    dependencyChart.timeScale().fitContent();
   };
-  const rows = links.map((l) => {
-    const box = el("input", { type: "checkbox", checked: shown.has(l.symbol), disabled: !l.series.length, ariaLabel: `Chart ${l.symbol}` });
+
+  const rows = monitored.map((l) => {
+    const stock = stocks[l.symbol] || {};
+    const ready = Boolean(stock.series?.length);
+    const box = el("input", { type: "checkbox", checked: ready, disabled: !ready, ariaLabel: `Show ${l.symbol} on the chart` });
     box.style.accentColor = color.get(l.symbol);
-    box.onchange = () => toggle(l, box.checked);
-    const remove = el("button", { className: "ghost", textContent: "✕", title: "Remove link" });
+    box.onchange = () => toggle(l.symbol, box.checked);
+    if (ready) toggle(l.symbol, true);
+    const remove = el("button", { className: "ghost", textContent: "✕", title: "Stop monitoring" });
     remove.onclick = async () => {
-      if (!confirm(`Remove the link to ${l.name}?`)) return;
+      if (!confirm(`Stop monitoring ${l.name || l.symbol}?`)) return;
       await fs.deleteDoc(ref("dependencies", l.id));
-      toast("Link removed. The table updates with the next data refresh.");
-      remove.closest("tr").remove();
+      await redraw();
     };
-    toggle(l, box.checked);
     return el("tr", {}, td(box),
-      td(el("span", {}, el("strong", { textContent: l.symbol }), el("div", { className: "muted small", textContent: l.name }))),
+      td(el("span", {}, el("strong", { textContent: l.symbol }), el("div", { className: "muted small", textContent: ready ? l.name : "Data after the next refresh" }))),
       td(el("span", {}, l.category, el("div", { className: "muted small", textContent: l.relationship }))),
-      td(pct(l.change_1m), true), td(pct(l.change_3m), true), td(pct(l.change_1y), true),
-      td(l.correlation === null ? "—" : l.correlation.toFixed(2), true),
-      td(pct(l.on_good_news), true), td(pct(l.on_bad_news), true), td(remove));
+      td(pct(stock.change_1m), true), td(pct(stock.change_3m), true), td(pct(stock.change_1y), true),
+      td(stock.correlation === null || stock.correlation === undefined ? "—" : stock.correlation.toFixed(2), true),
+      td(pct(stock.on_good_news), true), td(pct(stock.on_bad_news), true), td(remove));
   });
-  chart.timeScale().fitContent();
-  $("#dependency-table").replaceChildren(
-    el("p", { className: "legend", textContent: `Chart is rebased to 100 one year ago. “Correlation” compares daily moves with ${company.symbol || "a listed parent (not available for private companies)"}. “Good/bad news days” is the stock's average move on days when ${company.name} news was positive or negative (needs at least 8 days). Neither one proves cause.` }),
-    table([["Chart"], ["Stock"], ["Depends on it for"], ["1m", true], ["3m", true], ["1y", true], ["Correlation", true], ["Good news days", true], ["Bad news days", true], [""]], rows));
+  $("#dependency-table").replaceChildren(...(rows.length ? [
+    el("h3", { textContent: "Monitored" }),
+    el("p", { className: "legend", textContent: `Chart is rebased to 100 one year ago${company.symbol ? `; the thick blue line is ${company.symbol}` : " (a private company has no share price line)"}. “Correlation” compares daily moves with the company. “Good/bad news days” is the stock's average move on days when ${company.name} news was positive or negative (needs at least 8 days). Neither one proves cause.` }),
+    table([["Chart"], ["Stock"], ["Depends on it for"], ["1m", true], ["3m", true], ["1y", true], ["Correlation", true], ["Good news days", true], ["Bad news days", true], [""]], rows),
+  ] : [el("p", { className: "muted", textContent: suggested.length
+    ? "Nothing monitored yet. Tick companies below to compare them."
+    : "No suggestions yet. Click Refresh data, or add a ticker below." })]));
 }
+
+const readLinks = async (company) => (await fs.getDocs(fs.query(
+  fs.collection(database, "dependencies"), fs.where("parent_key", "==", company.key),
+))).docs.map((d) => ({ ...d.data(), id: d.id }));
 
 async function loadAnalysis() {
   const request = ++analysisRequest;
@@ -524,8 +571,8 @@ async function loadAnalysis() {
     fail("#news-list")(error);
   }
   try {
-    const data = await readResult("deps", company.id);
-    if (current() && data) drawDependencies(data, company);
+    const [data, links] = await Promise.all([readResult("deps", company.id), readLinks(company)]);
+    if (current()) drawDependencies(data, company, links);
   } catch (error) {
     fail("#dependency-table")(error);
   }
@@ -550,7 +597,8 @@ $("#dependency-form").addEventListener("submit", async (event) => {
       relationship: values.relationship.trim(), origin: "user",
     });
     form.reset();
-    toast(`Linked ${symbol}. It appears with the next data refresh.`);
+    toast(`Linked ${symbol}. Its prices arrive with the next data refresh.`);
+    loadAnalysis();
   } catch (error) {
     toast(error.message);
   }
