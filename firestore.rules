@@ -1,0 +1,10 @@
+rules_version = '2';
+service cloud.firestore {
+  // The browser never reads the database directly: only the server does, after checking who
+  // is signed in. The server's service account is not affected by these rules.
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

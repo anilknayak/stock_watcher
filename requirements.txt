@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+yfinance
+requests
+vaderSentiment
+tzdata
+google-cloud-firestore
+firebase-admin
