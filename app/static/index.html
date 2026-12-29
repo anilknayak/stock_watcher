@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stock Watcher</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/vendor/lightweight-charts.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Stock Watcher <span id="version" class="muted small"></span></h1>
+    <nav>
+      <a href="#entry" data-view="entry">Entry</a>
+      <a href="#sectors" data-view="sectors">Sectors</a>
+      <a href="#analyse" data-view="analyse">Analyse</a>
+    </nav>
+    <button id="signout" class="ghost" hidden>Sign out</button>
+  </header>
+
+  <div id="signin" class="card" hidden>
+    <p id="signin-message">Sign in to see your stocks.</p>
+    <button id="signin-button">Sign in with Google</button>
+  </div>
+
+  <main id="app" hidden>
+    <section id="entry">
+      <div class="card">
+        <h2>Add a stock</h2>
+        <form id="search-form" class="row">
+          <input id="search-input" placeholder="Company name or ticker, e.g. Nvidia or NVDA" required maxlength="80" autocomplete="off">
+          <button>Search</button>
+        </form>
+        <div id="search-results"></div>
+      </div>
+      <div class="card">
+        <h2>Your stocks</h2>
+        <div id="stock-table"></div>
+      </div>
+    </section>
+
+    <section id="sectors">
+      <div class="card row wrap">
+        <label>Find high performers in
+          <select id="sector-select"></select>
+        </label>
+        <button id="sector-search">🔍 Search sector</button>
+      </div>
+      <div id="sector-groups"></div>
+    </section>
+
+    <section id="analyse">
+      <div class="card row wrap">
+        <label>Company <select id="company-select"></select></label>
+        <div id="summary" class="row wrap"></div>
+      </div>
+      <div id="analysis-status" class="muted"></div>
+
+      <div id="price-section">
+        <div class="card">
+          <h2>Candlestick — last 1 year</h2>
+          <p class="legend"><span class="swatch sma20"></span>SMA 20 <span class="swatch sma50"></span>SMA 50 · arrows mark the latest candle patterns</p>
+          <div id="candle-chart" class="chart"></div>
+          <div id="pattern-list" class="chips"></div>
+        </div>
+        <div class="card">
+          <h2>Price line with news</h2>
+          <p class="legend">😊 positive news · 😟 negative news, on days with a larger than usual move. Click an icon or a row below to read the headlines. Dashed lines show the 30-day projected range.</p>
+          <div id="line-chart" class="chart"></div>
+          <div id="event-detail"></div>
+          <div id="event-list"></div>
+          <p class="muted small">News that appears on the same day as a move is not proof that it caused the move. The projection only extends last year's average drift and volatility (80% band). It is not a forecast of events and not investment advice.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>News sentiment</h2>
+        <div id="news-counts" class="row wrap"></div>
+        <div id="news-list"></div>
+      </div>
+
+      <div class="card">
+        <h2>Dependent companies</h2>
+        <p class="muted small">Suppliers, cloud partners, investors and power providers. Starter links are a hand-written guide: verify them and add your own.</p>
+        <div id="dependency-chart" class="chart short"></div>
+        <div id="dependency-table"></div>
+        <form id="dependency-form" class="row wrap">
+          <input name="symbol" placeholder="Ticker" required maxlength="20">
+          <input name="category" placeholder="Category, e.g. Energy" required maxlength="40" list="categories">
+          <input name="relationship" placeholder="Why it depends (optional)" maxlength="200" class="grow">
+          <datalist id="categories">
+            <option>Chips</option><option>Energy</option><option>Cloud &amp; investor</option>
+            <option>Memory</option><option>Networking</option><option>Data-center equipment</option>
+          </datalist>
+          <button>Add link</button>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="sector-dialog">
+    <div class="row between">
+      <h2 id="dialog-title"></h2>
+      <button class="ghost" id="dialog-close" aria-label="Close">✕</button>
+    </div>
+    <div class="row" id="period-buttons"></div>
+    <div id="leader-list"></div>
+    <div class="row between">
+      <span class="muted small">Ranked among the 150 largest NYSE and Nasdaq companies in the sector.</span>
+      <button id="add-selected" disabled>Add selected</button>
+    </div>
+  </dialog>
+
+  <div id="toast" role="status"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
