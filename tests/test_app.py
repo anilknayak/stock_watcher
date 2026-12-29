@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 import requests
 
-from app import analysis, archive, db, job, market, news
+from app import analysis, archive, db, job, market, news, seeds
 
 PROJECT = "demo-stock-watcher"  # the project whose rules the emulator loaded
 
@@ -77,7 +77,8 @@ def test_job_publishes_results(store, capsys):
     assert db.read("companies", "NOPE")["sector"] == "Not found"
     assert len(result("analysis", "NVDA")["candles"]) == archive.VIEW_DAYS
     assert result("analysis", "ANTHROPIC")["candles"] == []
-    assert "NVDA" in {link["symbol"] for link in result("deps", "ANTHROPIC")["links"]}
+    deps = result("deps", "ANTHROPIC")
+    assert "NVDA" in {s["symbol"] for s in deps["suggested"]} and deps["stocks"]["NVDA"]["series"]
     assert db.read("analysis", "removed") is None
     assert {c["symbol"] for c in result("meta", "directory")} >= {"TEC", "ENE"}
     # Public logs must not reveal the list.
@@ -217,3 +218,12 @@ def test_news_windows():
     assert news.windows(today, date(2026, 12, 28)) == [(date(2026, 12, 28), date(2026, 12, 30))]
     year = news.windows(today)
     assert len(year) == 12 and year[0][1] == date(2026, 12, 30)
+
+
+def test_suggestions():
+    symbols = lambda *a: [s["symbol"] for s in seeds.suggestions(*a)]
+    assert "NVDA" in symbols("ANTHROPIC", "Private")
+    assert "TSM" in symbols("ABC", "Technology", "Semiconductors")
+    assert symbols("ABC", "Technology", "Software—Infrastructure")[0] == "AMZN"
+    assert "SLB" in symbols("XOM", "Energy", "Oil & Gas Integrated")
+    assert "NVDA" not in symbols("NVDA") and symbols("ACME", "Private") == []

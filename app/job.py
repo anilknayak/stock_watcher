@@ -10,7 +10,7 @@ import re
 import sys
 from datetime import datetime, timedelta, timezone
 
-from . import analysis, archive, db, market
+from . import analysis, archive, db, market, seeds
 
 SYMBOL = re.compile(r"^[A-Z0-9^][A-Z0-9.\-=]{0,19}$")
 SLOW_REFRESH = timedelta(hours=20)  # sector rankings and the ticker list change slowly
@@ -54,19 +54,21 @@ def company_news(rows: list[dict], items: list[dict], fetched: str | None) -> di
             "fetched": fetched}
 
 
-def dependency_view(company: dict, links: list[dict], prices: dict, items: list[dict]) -> dict:
+def dependency_view(company: dict, symbols: list[str], suggested: list[dict], prices: dict,
+                    items: list[dict]) -> dict:
+    """Numbers for every monitored and suggested company, so ticking one shows it at once."""
     parent = prices.get(company.get("symbol"), [])
-    result = []
-    for link in sorted(links, key=lambda l: (l["category"], l["name"])):
-        rows = prices.get(link["symbol"], [])
-        entry = {**link, "price": rows[-1]["close"] if rows else None,
+    stocks = {}
+    for symbol in symbols:
+        rows = prices.get(symbol, [])
+        entry = {"price": rows[-1]["close"] if rows else None,
                  "correlation": analysis.correlation(parent, rows) if parent else None,
                  **analysis.news_reaction(rows, items),
                  "series": [{"time": r["time"], "close": r["close"]} for r in rows]}
         for period, days in market.PERIODS.items():
             entry[f"change_{period}"] = market.change(rows, days)
-        result.append(entry)
-    return {"links": result,
+        stocks[symbol] = entry
+    return {"suggested": suggested, "stocks": stocks,
             "parent": [{"time": r["time"], "close": r["close"]} for r in parent]}
 
 
@@ -89,15 +91,17 @@ def refresh_companies() -> int:
             symbol = company.get("symbol")
             own = [l for l in links
                    if l["parent_key"] == company["key"] and SYMBOL.match(l["symbol"])]
-            wanted = [l["symbol"] for l in own]
-            if symbol and SYMBOL.match(symbol):
-                wanted.append(symbol)
+            suggested = seeds.suggestions(company["key"], company.get("sector", ""),
+                                          company.get("industry", ""))
+            related = sorted({l["symbol"] for l in own} | {s["symbol"] for s in suggested})
+            wanted = related + ([symbol] if symbol and SYMBOL.match(symbol) else [])
             prices = archive.price_histories(wanted)
             rows = prices.get(symbol, [])
             db.publish("analysis", company["id"], company_analysis(company, rows))
             items, fetched = archive.company_headlines(company["id"], company["name"], symbol)
             db.publish("news", company["id"], company_news(rows, items, fetched))
-            db.publish("deps", company["id"], dependency_view(company, own, prices, items))
+            db.publish("deps", company["id"],
+                       dependency_view(company, related, suggested, prices, items))
         except Exception as error:
             failed += 1
             note(f"one company failed ({type(error).__name__})")
